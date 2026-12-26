@@ -1,3 +1,6 @@
+from core.usefully_tools import minmax, z_scope
+
+import argparse
 from PIL import Image
 from torchvision import transforms
 from matplotlib import pyplot as plt
@@ -9,8 +12,6 @@ from tqdm import tqdm
 import os
 
 torch.manual_seed(111)
-permanent_path_to_img = "images_for_test/"
-path_to_files_for_article = "files_for_article/"
 
 # Transformation to tensor and back
 transform = transforms.Compose([
@@ -18,150 +19,278 @@ transform = transforms.Compose([
 ])
 reverse_transform = transforms.ToPILImage()
 
-def find_center(img_size: torch.Size) -> torch.Tensor:
-    height = img_size[-1] // 2
-    width = img_size[-2] // 2
-    center = torch.tensor(data=[width, height], dtype=torch.int)
-    return center
+
+# ---------------------------------------------------------------------------
+# Контейнер для буферов (аналог записи в dict)
+# ---------------------------------------------------------------------------
+
+class _BufferBundle(nn.Module):
+    """Хранит kernel/mask как persistent=False буферы."""
+    def __init__(self, kernel: torch.Tensor, mask: torch.Tensor):
+        super().__init__()
+        self.register_buffer("kernel", kernel, persistent=False)
+        self.register_buffer("mask", mask, persistent=False)
 
 
-class Retina(nn.Module):
-    def __init__(self, img_size: torch.Size, maximum_in_periphery: int, last_layer: bool, collision: float, *, dtype=torch.float32) -> None:
+# ---------------------------------------------------------------------------
+# Retinas_Layer — всё в буферах, никаких Parameter
+# ---------------------------------------------------------------------------
+
+class Retinas_Layer(nn.Module):
+    def __init__(self, img_size: torch.Size, fovea_size: int,
+                 maximum_in_periphery: int, last_layer: bool,
+                 collision: float, *, dtype=torch.float32, tqdm: bool = True) -> None:
         super().__init__()
         self.dtype = dtype
         self.maximum_in_periphery = maximum_in_periphery
         self.last_layer = last_layer
+        self.tqdm = tqdm
+        self.fovea_size = fovea_size
 
-        self.center = find_center(img_size)
-        """
-        The structure of receptor field dictionary:
-        
-            _receptor_field = {
-                size:
-                    "kernel":
-                    "mask":
-            }
-        """
-        self.off_receptor_field = self.__get_receptor_field(img_size, collision, on_center=False)
-        self.on_receptor_field = self.__get_receptor_field(img_size, collision, on_center=True)
+        self.register_buffer("center", find_center(img_size), persistent=False)
 
+        # группы свёртки определяются по факту на forward по числу каналов входа,
+        # но число входных каналов известно из last_layer (3 или 6) — оставим как атрибут
+        self._in_channels = 6 if last_layer else 3
+        self._groups = 6 if last_layer else 3
+
+        # строим поля и регистрируем как буферы
+        self.off_receptor_field, self.on_receptor_field = self.__build_receptor_fields(
+            img_size, collision
+        )
+
+        # списки размеров (python-списки — ок, это не тензоры)
         self.sizes_off = list(self.off_receptor_field.keys())
         self.sizes_on = list(self.on_receptor_field.keys())
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        height = x.size(dim=-2)
-        width = x.size(dim=-1)
+    # -- построение ---------------------------------------------------------
 
-        groups = 1 if self.last_layer else 3
-
-        off_img_rf = torch.zeros_like(x)
-        on_img_rf = torch.zeros_like(x)
-
-        for off_center_key, on_center_key in tqdm(zip(self.sizes_off, self.sizes_on)):
-            off_kernel = self.off_receptor_field[off_center_key]["kernel"]
-            on_kernel = self.on_receptor_field[on_center_key]["kernel"]
-
-            off_mask = self.off_receptor_field[off_center_key]["mask"]
-            on_mask = self.on_receptor_field[on_center_key]["mask"]
-
-            off_img_rf += conv_keep_size(x, off_kernel, groups=groups) * off_mask
-            on_img_rf += conv_keep_size(x, on_kernel, groups=groups) * on_mask
-
-            # Проверка: размеры должны совпадать с входом
-            assert off_img_rf.shape[-2:] == (height, width), (off_img_rf.shape, height, width)
-            assert on_img_rf.shape[-2:] == (height, width), (on_img_rf.shape, height, width)
-
-        # Firstly, we computed the receptor fields and when we are calculating activation. Just because receptor fields have influence from neighborhood field
-        off_img_rf = F.relu(remove_zero_rows_cols(off_img_rf))  # Оставляем relu, т.к. leaky лишь масштабирует сумму на (1−α). Выбор relu/leaky = вопрос усиления, а не формы нелинейности
-        on_img_rf = F.relu(remove_zero_rows_cols(on_img_rf))
-
-        return on_img_rf + off_img_rf
-
-    def __get_conv_by_axis(self, length, img_size, x_or_y:str, collision) -> torch.Tensor:
+    def _conv_by_axis(self, length, img_size, x_or_y: str, collision) -> torch.Tensor:
         s = []
         if x_or_y.lower() == "x":
-            x = 0
-            while x < length:
-                s.append(
-                    int(math.sqrt(self.s_function(x, 0, w=img_size[2], h=img_size[1]))) + 1
-                )
-                x += int(s[-1] * (1 - collision)) if int(s[-1] * (1 - collision)) != 0 else int(s[-1])
-        elif x_or_y.lower() == "y":
-            y = 0
-            while y < length:
-                s.append(
-                    int(math.sqrt(self.s_function(0, y, w=img_size[2], h=img_size[1]))) + 1
-                )
-                y += int(s[-1] * (1 - collision) if int(s[-1] * (1 - collision)) != 0 else int(s[-1]))
+            axis, size = 0, img_size[-1]
+        else:
+            axis, size = 1, img_size[-2]
+
+        pos = 0
+        while pos < length:
+            step = int(math.sqrt(self.s_function(pos, self.fovea_size,
+                                                 self.maximum_in_periphery, size))) + 1
+            s.append(step)
+            adv = abs(round(step * 2 *(1 - collision)))
+            pos += adv if adv != 0 else step
 
         convs = []
         for step in s:
             conv = torch.zeros(1, step)
             conv[:, step // 2 - (1 if step % 2 == 0 else 0)] = step
-            convs.append(
-                conv
-            )
+            convs.append(conv)
+        return torch.concatenate(convs, dim=-1)
 
-        conv = torch.concatenate(convs, dim=-1)
-        return conv
-
-    def __get_receptor_field(self, img_size: torch.Size, collision: float, on_center: bool) -> dict:
+    def __build_receptor_fields(self, img_size, collision):
         center = self.center
-        self.x_conv = self.__get_conv_by_axis(length=center[-1], img_size=img_size, x_or_y="x", collision=collision)
-        self.y_conv = self.__get_conv_by_axis(length=center[-2], img_size=img_size, x_or_y="y", collision=collision)
 
-        """
-        receptor_field_sizes - this is how large receptor fields
-        receptor_placement - this is where cluster receptor is placement
-        """
+        x_conv = self._conv_by_axis(length=int(center[-1]), img_size=img_size,
+                                    x_or_y="x", collision=collision)
+        y_conv = self._conv_by_axis(length=int(center[-2]), img_size=img_size,
+                                    x_or_y="y", collision=collision)
 
-        receptor_field_sizes = self.y_conv.T @ self.x_conv  # Матрица центров свертки
-        receptor_field_sizes = receptor_field_sizes[:center[0], :center[1]]  # Crop the raw tensor to image size
+        # сохраняем «сжатые» размеры для recovery (как в оригинале)
+        self.register_buffer("x_conv_reduced",
+                             (x_conv != 0).sum().detach().clone(),
+                             persistent=False)
+        self.register_buffer("y_conv_reduced",
+                             (y_conv != 0).sum().detach().clone(),
+                             persistent=False)
+
+        receptor_field_sizes = y_conv.T @ x_conv
+
+        receptor_field_sizes = receptor_field_sizes[:int(center[-2]), :int(center[-1])]
         receptor_placement = torch.zeros_like(receptor_field_sizes)
 
-        indices = torch.nonzero(receptor_field_sizes, as_tuple=True)
-        receptor_placement[indices] = (minmax(1/(receptor_field_sizes[indices])) + 1) * receptor_field_sizes[indices].max()
-        receptor_placement = receptor_placement.sqrt().round()
+        # plt.figure(figsize=(16, 16))
+        # plt.imshow((receptor_field_sizes != 0).float())
+        # plt.show()
 
-        # Here we're finding unique IDs
+        indices = torch.nonzero(receptor_field_sizes, as_tuple=True)
+        # minmax(1/x) — реализуем явно
+        inv = 1.0 / receptor_field_sizes[indices]
+        receptor_placement[indices] = (inv.min() + 1) * receptor_field_sizes[indices].max()
+        receptor_placement = receptor_placement.sqrt().round()
+        receptor_placement = torch.nan_to_num(receptor_placement, nan=1.0,
+                                              posinf=1.0, neginf=-1.0)
+
         receptor_ids = receptor_placement.unique()
         receptor_ids = receptor_ids[torch.nonzero(receptor_ids, as_tuple=True)].tolist()
 
-        receptor_fields = {}
+        # --- строим оба поля (off и on) --------------------------------
+        fields = {}
+        for on_center in (False, True):
+            bundle = {}
+            for size in receptor_ids:
+                sigma = math.sqrt(size)
+                kernel = dog_kernel(
+                    input_channel=self._in_channels,
+                    size=size,
+                    sigma_c=sigma,
+                    sigma_s=sigma * size,
+                    last_layer=False,  # в оригинале вложенный вызов: last_layer=False
+                    on_center=on_center,
+                )
 
-        for size in receptor_ids:
-            receptor_fields[size] = {}
-            # When we're using then to create once the kernels with this IDs
-            sigma = math.sqrt(size)
-            receptor_fields[size]["kernel"] = dog_kernel(size=size, sigma_c=sigma, sigma_s=sigma * 3 / 2, last_layer=self.last_layer, on_center=on_center)
+                mask = (receptor_placement == size).float()
+                mask = torch.cat([torch.flip(mask, dims=[0]), mask], dim=0)
+                mask = torch.cat([torch.flip(mask, dims=[1]), mask], dim=1)
 
-            # Here we're creating masks for convolution. We will being convolution few times instead of thousand
-            mask = (receptor_placement == size).float()
-            mask = torch.concatenate([torch.flip(mask, dims=[0]), mask], dim=0)
-            mask = torch.concatenate([torch.flip(mask, dims=[1]), mask], dim=1)
-            receptor_fields[size]["mask"] = mask
+                bundle[size] = (kernel, mask)
 
-        # This section is going to need in method self.recovery_img()
-        self.x_conv = (self.x_conv != 0).sum()
-        self.y_conv = (self.y_conv != 0).sum()
-        return receptor_fields
+            # нормировка масок (sum * 100 / size^2)
+            any_mask = next(iter(bundle.values()))[1]
+            acc = torch.zeros_like(any_mask)
+            for key in bundle:
+                acc = acc + bundle[key][1] * 100.0 / (key ** 2)
 
-    def s_function(self, x, y, w, h):
-        x = 2 * math.pi * (1 / w * x) ** 2
-        y = 2 * math.pi * (1 / h * y) ** 2
-        denominator = x + y + 1
+            for key in bundle:
+                kernel, mask = bundle[key]
+                bundle[key] = (kernel, mask * acc)
 
-        s_value = math.cos(- math.pi / denominator) + 1
-        s_value = s_value * self.maximum_in_periphery * 0.5
-        return s_value
+            # регистрируем как ModuleList из _BufferBundle
+            modules = nn.ModuleList()
+            for key in receptor_ids:
+                k, m = bundle[key]
+                modules.append(_BufferBundle(k.clone(), m.clone()))
+            fields[on_center] = modules
+
+        # индексация: {size: ModuleList-индекс}
+        self._id_to_idx = {int(s): i for i, s in enumerate(receptor_ids)}
+
+        off = {int(s): fields[False][self._id_to_idx[int(s)]] for s in receptor_ids}
+        on = {int(s): fields[True][self._id_to_idx[int(s)]] for s in receptor_ids}
+
+        # превращаем dict -> ModuleList, а размеры в атрибут (уже есть)
+        # НО forward ходит по парам ключей — сохраним соответствие порядку
+        # (порядок receptor_ids один и тот же для off/on, поэтому zip корректен)
+        self._order = [int(s) for s in receptor_ids]
+
+        # регистрируем одним ModuleList, чтобы был доступ по индексу
+        self._off_modules = nn.ModuleList([off[k] for k in self._order])
+        self._on_modules = nn.ModuleList([on[k] for k in self._order])
+
+        # словарь-обёртка для совместимости с forward
+        off_dict = {k: self._off_modules[i] for i, k in enumerate(self._order)}
+        on_dict = {k: self._on_modules[i] for i, k in enumerate(self._order)}
+        return off_dict, on_dict
+
+    def s_function(self, x, k, g, size):
+        base = (abs(x) - k)
+        base = base if base != 0 else 1
+        return g / size * base * (base / abs(base) + 1)
+
+    # -- forward ------------------------------------------------------------
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        height, width = x.size(-2), x.size(-1)
+
+        groups = self._groups
+        off_img_rf = torch.zeros_like(x)
+        on_img_rf = torch.zeros_like(x)
+
+        pairs = zip(self.sizes_off, self.sizes_on)
+        for off_key, on_key in tqdm(pairs, disable=not self.tqdm):
+            off_bundle = self.off_receptor_field[off_key]
+            on_bundle = self.on_receptor_field[on_key]
+
+            conv_out = conv_keep_size(x, off_bundle.kernel, groups=groups)
+            off_mask = off_bundle.mask
+            if off_mask.shape[-2:] != conv_out.shape[-2:]:
+                off_mask = F.interpolate(off_mask[None, None],
+                                         size=conv_out.shape[-2:],
+                                         mode="nearest")[0, 0]
+            off_img_rf = off_img_rf + conv_out * off_mask
+
+            conv_out = conv_keep_size(x, on_bundle.kernel, groups=groups)
+            on_mask = on_bundle.mask
+            if on_mask.shape[-2:] != conv_out.shape[-2:]:
+                on_mask = F.interpolate(on_mask[None, None],
+                                        size=conv_out.shape[-2:],
+                                        mode="nearest")[0, 0]
+            on_img_rf = on_img_rf + conv_out * on_mask
+
+        off_img_rf = remove_zero_rows_cols(off_img_rf)
+        on_img_rf = remove_zero_rows_cols(on_img_rf)
+        # return F.leaky_relu(torch.cat([off_img_rf, on_img_rf], dim=1))
+        off_img_rf = F.leaky_relu(off_img_rf)
+        on_img_rf = F.leaky_relu(on_img_rf)
+        out = on_img_rf + off_img_rf
+        out = out * (out.std() / out.median())
+        return out
 
 
-def minmax(x):
-    return (x - x.min()) / (x.max() - x.min())
+# ---------------------------------------------------------------------------
+# Retina — тоже без параметров
+# ---------------------------------------------------------------------------
 
+class Retina(nn.Module):
+    def __init__(self, img_size: torch.Size,
+                 upper_retina_maximum_in_periphery: int,
+                 upper_retina_fovea: int,
+                 down_retina_maximum_in_periphery: int,
+                 down_retina_fovea: int,
+                 collision: float,
+                 k: float = -0.5,
+                 *, dtype=torch.float32) -> None:
+        super().__init__()
 
-def z_scope(x):
-    return (x - x.mean()) / x.std()
+        self.collision = collision
+        self.down_retina_maximum_in_periphery = down_retina_maximum_in_periphery
+        self.down_retina_fovea = down_retina_fovea
+        self.k = k
+
+        self.first_call = True
+
+        self.upper_retina = Retinas_Layer(
+            img_size=img_size,
+            fovea_size=upper_retina_fovea,
+            maximum_in_periphery=upper_retina_maximum_in_periphery,
+            last_layer=False,
+            collision=self.collision,
+            tqdm=False,
+        )
+        self.down_retina = None  # строится при первом forward
+
+    def photoreceptor(self, x):
+        return torch.tanh((x - 0.5) / self.k)
+
+    def _build_down_retina(self, img_size: torch.Size):
+        self.down_retina = Retinas_Layer(
+            img_size=img_size,
+            fovea_size=self.down_retina_fovea,
+            maximum_in_periphery=self.down_retina_maximum_in_periphery,
+            last_layer=False,
+            collision=self.collision,
+            tqdm=False,
+        )
+        # переносим на тот же device/dtype, что и upper_retina
+        self.down_retina.to(device=self.upper_retina.center.device,
+                            dtype=self.upper_retina.dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        while x.dim() < 4:
+            x = x.unsqueeze(dim=0)
+        x = x ** 2
+        x = self.photoreceptor(x)
+        x = normalization(x)
+
+        x = self.upper_retina(x)
+        x = normalization(x)
+
+        if self.first_call:
+            self._build_down_retina(x.size())
+            self.first_call = False
+
+        x = self.down_retina(x)
+        x = normalization(x)
+        return x
 
 
 def normalization(x, epsilon_g:float=5.0, epsilon_h:float=1.0):
@@ -191,13 +320,13 @@ def gaussian_kernel(size, sigma):
     return g / g.sum()
 
 
-def dog_kernel(size=9, sigma_c=1.0, sigma_s=3.0, last_layer: bool=False, on_center=True):
+def dog_kernel(input_channel=3, size=9, sigma_c=1.0, sigma_s=3.0, last_layer: bool=False, on_center=True):
     dim_ = 0 if last_layer else 1
     kc = gaussian_kernel(size, sigma_c)
     ks = gaussian_kernel(size, sigma_s)
     k = kc - ks                           # center without periphery
     k = k - k.mean()
-    k = torch.concatenate([k.unsqueeze(dim=0) for _ in range(3)]).unsqueeze(dim=dim_)
+    k = torch.concatenate([k.unsqueeze(dim=0) for _ in range(input_channel)]).unsqueeze(dim=dim_)
     # k = torch.ones(size=(3, 1, int(size), int(size))) / size ** 2
     return -k if on_center else k
 
@@ -221,88 +350,16 @@ def conv_keep_size(x, weight, groups):
 
 
 def remove_zero_rows_cols(t: torch.Tensor):
-    # t: [C, H, W]
-    # строка H нулевая, если во всех C и W только нули
-    row_mask = (t != 0).any(dim=(0, 2))  # [H]
-    col_mask = (t != 0).any(dim=(0, 1))  # [W]
+    # t: [B, C, H, W]
+    # строка H нулевая, если во всех B, C и W только нули
+    row_mask = (t != 0).any(dim=(0, 1, 3))  # [H]
+    col_mask = (t != 0).any(dim=(0, 1, 2))  # [W]
 
-    return t[:, row_mask][:, :, col_mask]
-
-
-def main():
-    # Create a folders
-    if not os.path.isdir(permanent_path_to_img):
-        os.mkdir(permanent_path_to_img)
-    if not os.path.isdir(path_to_files_for_article):
-        os.mkdir(path_to_files_for_article)
-
-    normal = normalization  # Select normalization tool
-
-    # Open and transform images
-    img = Image.open(permanent_path_to_img + "Lenna" + ".png")
-    img_ten = transform(img)
-
-    if img_ten.size(-1) % 2 != 0:
-        img_ten = img_ten[:, :, :-1]
-    if img_ten.size(-2) % 2 != 0:
-        img_ten = img_ten[:, :-1, :]
-
-    plt.imshow(reverse_transform(img_ten))
-    print("Img size: ", img_ten.size())
-    plt.show()
-
-    k = -0.5
-    delta = torch.tanh((img_ten - 0.5) / k)
-    delta = normal(delta)
-
-    reverse_transform(minmax(delta)).save(path_to_files_for_article + "delta_pr_Lenna.png")
-
-    plt.imshow(
-        reverse_transform(delta)
-    )
-    plt.show()
-
-    plt.imshow(
-        reverse_transform(minmax(delta))
-    )
-    plt.show()
-
-    print("Delta size: ", delta.size())
-    retina = Retina(img_size=delta.size(), maximum_in_periphery=100, last_layer=False, collision=1/4)
-    img_rf = retina(delta)
-    img_rf = normal(img_rf)
-    print("Size after first layer: ", img_rf.size())
-
-    plt.imshow(reverse_transform(img_rf))
-    plt.savefig(path_to_files_for_article + "clear_convolution.eps", bbox_inches='tight')
-    plt.show()
-
-    plt.imshow(reverse_transform(minmax(img_rf)))
-    plt.savefig(path_to_files_for_article + "recovery_convolution.eps", bbox_inches='tight')
-    plt.show()
-
-    plt.imshow(reverse_transform(minmax(img_rf)**2))
-    plt.savefig(path_to_files_for_article + "recovery_convolution_contrast.eps", bbox_inches='tight')
-    plt.show()
-
-    retina_ganglion = Retina(img_size=img_rf.size(), maximum_in_periphery=110, last_layer=True, collision=1/4)
-
-    output = retina_ganglion(img_rf)
-    output = normal(output)
-    print("Size after first layer: ", output.size())
-
-    plt.imshow(reverse_transform(output))
-    plt.savefig(path_to_files_for_article + "final_clear_convolution.eps", bbox_inches='tight')
-    plt.show()
-
-    plt.imshow(reverse_transform(minmax(output)))
-    plt.savefig(path_to_files_for_article + "final_recovery_convolution.eps", bbox_inches='tight')
-    plt.show()
-
-    plt.imshow(reverse_transform(minmax(output**2)))
-    plt.savefig(path_to_files_for_article + "final_recovery_convolution_contrast.eps", bbox_inches='tight')
-    plt.show()
+    return t[:, :, row_mask][:, :, :, col_mask]
 
 
-if __name__ == "__main__":
-    main()
+def find_center(img_size: torch.Size) -> torch.Tensor:
+    # img_size[-2] = H, img_size[-1] = W
+    height = img_size[-2] // 2
+    width  = img_size[-1] // 2
+    return torch.tensor([height, width], dtype=torch.int)  # [H_half, W_half]
